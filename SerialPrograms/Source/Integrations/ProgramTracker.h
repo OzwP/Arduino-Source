@@ -105,7 +105,10 @@ public:
     void remove_program(uint64_t program_id);
 
     //  Track "console" and return its new console ID. "program_id" is the
-    //  program that owns it; leave it empty for a panel without a program.
+    //  program that owns it. Leave it empty for a console that no program
+    //  owns: one in a panel that cannot be run, such as the Virtual Console,
+    //  Multi-Controller Tester or Multi-Console Viewer. Agents can still
+    //  send inputs to those consoles.
     uint64_t add_console(std::optional<uint64_t> program_id, TrackableConsole& console);
     void remove_console(uint64_t console_id);
 
