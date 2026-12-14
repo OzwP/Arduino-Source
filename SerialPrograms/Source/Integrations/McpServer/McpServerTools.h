@@ -3,7 +3,7 @@
  *  From: https://github.com/PokemonAutomation/
  *
  *  The tools that AI agents call through SerialPrograms' MCP server: see the
- *  Switch's screen, press buttons, move the sticks, start and stop the open
+ *  Switch's screen, send commands to its controller, start and stop the open
  *  program, read the log, and close SerialPrograms. "McpServerHost" serves
  *  them.
  *
@@ -58,9 +58,10 @@ private:
 //  Add SerialPrograms' tools to "tools".
 //
 //  The tools reach the consoles of the panel open in the main window through
-//  `ProgramTracker`, like the Discord integration does. Input tools use the
-//  console's first controller, which must be a Pro Controller, and refuse to
-//  run while a program runs on that console.
+//  `ProgramTracker`, like the Discord integration does. The controller tool
+//  sends command strings that each controller reads in its own format
+//  (`AbstractController::run_string_command()`), and refuses to run while a
+//  program runs on that console.
 //
 //  The tools wait through "canceller", which must outlive "tools".
 //

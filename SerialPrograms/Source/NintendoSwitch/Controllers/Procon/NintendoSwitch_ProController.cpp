@@ -71,12 +71,47 @@ ControllerClass ProController::controller_class() const noexcept{
 
 
 
+namespace{
+
+//  Given a Pro Controller state whose buttons may include "BUTTON_UP",
+//  "BUTTON_DOWN", "BUTTON_LEFT" and "BUTTON_RIGHT", move them to the D-pad, e.g.
+//  BUTTON_UP | BUTTON_RIGHT becomes DPAD_UP_RIGHT. Those buttons are the left
+//  Joy-Con's arrow buttons, named "Up", "Down", "Left" and "Right" in command
+//  strings. The Pro Controller has a D-pad in their place and would drop them.
+//  Return false for opposite directions, like up with down.
+bool move_arrow_buttons_to_dpad(ProControllerState& state){
+    const Button arrow_buttons = BUTTON_UP | BUTTON_DOWN | BUTTON_LEFT | BUTTON_RIGHT;
+    const Button pressed_arrows = state.buttons & arrow_buttons;
+    state.buttons ^= pressed_arrows;
+
+    const bool up       = (pressed_arrows & BUTTON_UP) != BUTTON_NONE;
+    const bool down     = (pressed_arrows & BUTTON_DOWN) != BUTTON_NONE;
+    const bool left     = (pressed_arrows & BUTTON_LEFT) != BUTTON_NONE;
+    const bool right    = (pressed_arrows & BUTTON_RIGHT) != BUTTON_NONE;
+    if ((up && down) || (left && right)){
+        return false;
+    }
+    if (up){
+        state.dpad = right ? DPAD_UP_RIGHT : left ? DPAD_UP_LEFT : DPAD_UP;
+    }else if (down){
+        state.dpad = right ? DPAD_DOWN_RIGHT : left ? DPAD_DOWN_LEFT : DPAD_DOWN;
+    }else if (right){
+        state.dpad = DPAD_RIGHT;
+    }else if (left){
+        state.dpad = DPAD_LEFT;
+    }
+    return true;
+}
+
+}
+
 bool ProController::run_string_command(Milliseconds duration, const std::string& command){
     //  stop
     //  replace
     //  wait
     //  A,B
     //  A,B|JSL:+0.5:-0.5
+    //  Up,Right            (the D-pad, here up-right)
 
     std::vector<std::string> tokens = StringTools::split(command, "|");
     if (tokens.empty()){
@@ -118,6 +153,9 @@ bool ProController::run_string_command(Milliseconds duration, const std::string&
             continue;
         }
         state.buttons |= string_to_button(token, ",");
+    }
+    if (!move_arrow_buttons_to_dpad(state)){
+        return false;
     }
 
     state.execute(nullptr, true, *this, duration);

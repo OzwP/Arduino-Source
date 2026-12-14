@@ -71,6 +71,13 @@ public:
 
 
 public:
+    //  Send "command" to controller "controller_index" of console "console_id".
+    //  The controller reads the command in its own format, see
+    //  `AbstractController::run_string_command()`, e.g. "A,B" presses A and B
+    //  together on a Pro Controller for "duration". The command is queued, so
+    //  this returns before it plays out.
+    //  Return an empty string on success, otherwise the error, e.g. when the
+    //  user turned off the controller's input or it can't read the command.
     std::string run_controller_command(
         uint64_t console_id, uint64_t controller_index,
         Milliseconds duration,

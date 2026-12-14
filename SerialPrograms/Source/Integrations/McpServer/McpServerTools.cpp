@@ -7,9 +7,12 @@
  *  panel like the Virtual Console. An agent usually has one console to work
  *  with, so "console_id" is optional in every tool.
  *
- *  Input tools send their inputs to the console's controller a little at a
- *  time, wait for them to play out, and by default return a screenshot taken
- *  a moment later. So the agent sees the result of its inputs in one call.
+ *  The controller tool sends command strings, like "A" or "B|JSL:0:1", to a
+ *  console's controller, which reads them in its own format
+ *  (`AbstractController::run_string_command()`). The tool sends them one at a
+ *  time, waits for them to play out, and by default returns a screenshot
+ *  taken a moment later. So the agent sees the result of its inputs in one
+ *  call.
  *
  *  A tool reports a problem the agent should react to (no console, a program
  *  is running, ...) by throwing `std::runtime_error`. `McpServer` turns it
@@ -37,9 +40,9 @@
 #include "CommonFramework/ImageTypes/ImageRGB32_OpenCV.h"
 #include "CommonFramework/Logging/Logger.h"
 #include "CommonFramework/VideoPipeline/VideoFeed.h"
+#include "Controllers/Controller.h"
 #include "Controllers/ControllerSession.h"
 #include "Controllers/ControllerTypeStrings.h"
-#include "NintendoSwitch/Controllers/Procon/NintendoSwitch_ProController.h"
 #include "Integrations/ProgramTracker.h"
 #include "McpServerTools.h"
 
@@ -49,22 +52,21 @@ namespace Integration{
 using namespace std::chrono_literals;
 using Mcp::McpContent;
 using Mcp::McpToolResult;
-using NintendoSwitch::Button;
-using NintendoSwitch::DpadPosition;
 
 
 const std::string MCP_TOOL_INSTRUCTIONS =
     "You control a Nintendo Switch through SerialPrograms (Pokemon Automation). "
     "A microcontroller acts as the Switch's controller, and a capture card shows the Switch's screen.\n"
     "\n"
-    "- Call get_status first. It lists the open program, its consoles, and whether the program is running.\n"
-    "- Call screenshot to see the screen. press_buttons and move_stick also return a screenshot, "
-    "taken settle_ms after the inputs finish.\n"
-    "- Input tools are refused while a program runs on the console. "
+    "- Call get_status first. It lists the open program, its consoles and their controllers, "
+    "and whether the program is running.\n"
+    "- Call screenshot to see the screen. run_controller_commands also returns a screenshot, "
+    "taken settle_ms after its commands finish.\n"
+    "- run_controller_commands is refused while a program runs on the console. "
     "Call stop_program first if the user wants you to take over.\n"
-    "- Menus usually need a short press (hold_ms 80) and 300 to 800 ms to animate. "
+    "- Menus usually need a short press (80 ms) and 300 to 800 ms to animate. "
     "Walk by tilting a stick for a duration.\n"
-    "- Switch controls: A confirms, B goes back, HOME opens the Home menu.\n"
+    "- Switch controls: A confirms, B goes back, Home opens the Home menu.\n"
     "- A black screen may mean that the Switch is asleep or that no capture card is selected. Ask the user.\n"
     "- Call shutdown_app only when the user asks you to close SerialPrograms.";
 
@@ -78,21 +80,16 @@ const int SCREENSHOT_JPEG_QUALITY = 85;
 //  Input tools return screenshots at most this wide.
 const size_t INPUT_TOOL_SCREENSHOT_WIDTH = 1280;
 
-//  The longest input sequence that one press_buttons or move_stick call may send.
+//  The longest that the commands of one run_controller_commands call may take.
 const Milliseconds MAX_INPUT_DURATION = 60s;
 
-//  Input tools send their inputs in pieces at most this long. Pieces in a row
-//  with the same buttons and stick tilt stay one hold on the Switch.
-const Milliseconds MAX_INPUT_PIECE = 500ms;
+//  The longest command string that run_controller_commands accepts.
+const size_t MAX_COMMAND_LENGTH = 100;
 
-//  Input tools keep at most about this much input queued ahead of the Switch.
-//  See `play_controller_input()`.
+//  run_controller_commands sends its next command once at most this much of
+//  the earlier ones is still queued ahead of the Switch.
+//  See `play_controller_commands()`.
 const Milliseconds INPUT_LOOKAHEAD = 1000ms;
-
-//  With repeat above 1, press_buttons needs at least this much release
-//  between presses: with none, the presses run together into one long press.
-//  Games read the controller once per frame (1/60 s), so this spans 3 frames.
-const Milliseconds MIN_RELEASE_BETWEEN_PRESSES = 50ms;
 
 //  start_program and stop_program wait this long for the program to change state.
 const Milliseconds PROGRAM_START_TIMEOUT = 5s;
@@ -102,45 +99,10 @@ const Milliseconds PROGRAM_STOP_TIMEOUT = 10s;
 const Milliseconds PROGRAM_STATE_POLL_INTERVAL = 100ms;
 
 
-//  The button names that agents use, e.g. "A" or "ZL", mapped to the Pro
-//  Controller's buttons. The D-pad is apart, in `DPAD_NAMES`.
-const std::map<std::string, Button> BUTTON_NAME_TO_BUTTON{
-    {"A",       NintendoSwitch::BUTTON_A},
-    {"B",       NintendoSwitch::BUTTON_B},
-    {"X",       NintendoSwitch::BUTTON_X},
-    {"Y",       NintendoSwitch::BUTTON_Y},
-    {"L",       NintendoSwitch::BUTTON_L},
-    {"R",       NintendoSwitch::BUTTON_R},
-    {"ZL",      NintendoSwitch::BUTTON_ZL},
-    {"ZR",      NintendoSwitch::BUTTON_ZR},
-    {"PLUS",    NintendoSwitch::BUTTON_PLUS},
-    {"MINUS",   NintendoSwitch::BUTTON_MINUS},
-    {"HOME",    NintendoSwitch::BUTTON_HOME},
-    {"CAPTURE", NintendoSwitch::BUTTON_CAPTURE},
-    {"LCLICK",  NintendoSwitch::BUTTON_LCLICK},
-    {"RCLICK",  NintendoSwitch::BUTTON_RCLICK},
-};
-
-//  The D-pad direction names that agents use. Two of them pressed together,
-//  like "DPAD_UP" and "DPAD_RIGHT", make a diagonal.
-const std::vector<std::string> DPAD_NAMES{"DPAD_UP", "DPAD_DOWN", "DPAD_LEFT", "DPAD_RIGHT"};
-
-
-//  One state of the Pro Controller that an input tool holds for a while.
-struct ControllerInput{
-    //  The buttons held down, e.g. `BUTTON_L | BUTTON_R`.
-    Button buttons = NintendoSwitch::BUTTON_NONE;
-    //  The D-pad direction held down.
-    DpadPosition dpad = NintendoSwitch::DPAD_NONE;
-    //  Each stick's tilt, from -1 to 1 on each axis. +x is right and +y is up.
-    JoystickPosition left_joystick;
-    JoystickPosition right_joystick;
-};
-
-//  One stretch of an input tool's inputs: the tool's controller input held
-//  ("pressed" is true), or nothing held between presses, for "duration".
-struct InputPiece{
-    bool pressed = false;
+//  One command of a run_controller_commands call: the text that the
+//  controller reads, e.g. "A,B" or "wait", and how long it lasts.
+struct ControllerCommand{
+    std::string text;
     Milliseconds duration{0};
 };
 
@@ -220,27 +182,37 @@ uint64_t resolve_program_id(const JsonObject& arguments){
 }
 
 
-//  Given a console ID, throw `std::runtime_error` if a program is running on
-//  that console: the program's inputs and the agent's would mix.
-void throw_if_program_running(uint64_t console_id){
+//  Given a console ID, return an error message for the agent if a program is
+//  running on that console, otherwise an empty string.
+std::string running_program_error(uint64_t console_id){
     ProgramTracker& tracker = ProgramTracker::instance();
     std::map<uint64_t, std::optional<uint64_t>> console_to_program = tracker.all_consoles();
     auto console_iter = console_to_program.find(console_id);
     if (console_iter == console_to_program.end() || !console_iter->second.has_value()){
-        return;
+        return "";
     }
     const uint64_t program_id = console_iter->second.value();
     std::map<uint64_t, ProgramTrackingState> programs = tracker.all_programs();
     auto program_iter = programs.find(program_id);
     if (program_iter == programs.end()){
-        return;
+        return "";
     }
     const ProgramState state = program_iter->second.state;
-    if (state == ProgramState::RUNNING || state == ProgramState::STOPPING){
-        throw std::runtime_error(std::format(
-            "Program {} is {} on console {}. Call stop_program first, or wait for it to finish.",
-            program_id, program_state_name(state), console_id
-        ));
+    if (state != ProgramState::RUNNING && state != ProgramState::STOPPING){
+        return "";
+    }
+    return std::format(
+        "Program {} is {} on console {}. Call stop_program first, or wait for it to finish.",
+        program_id, program_state_name(state), console_id
+    );
+}
+
+//  Given a console ID, throw `std::runtime_error` if a program is running on
+//  that console: the program's inputs and the agent's would mix.
+void throw_if_program_running(uint64_t console_id){
+    const std::string error = running_program_error(console_id);
+    if (!error.empty()){
+        throw std::runtime_error(error);
     }
 }
 
@@ -271,81 +243,36 @@ ProgramState wait_for_program_state(
 }
 
 
-//  Given whether each D-pad direction is held, return the D-pad position.
-//  Throw `std::runtime_error` for opposite directions, like up with down.
-DpadPosition to_dpad_position(bool up, bool down, bool left, bool right){
-    if ((up && down) || (left && right)){
-        throw std::runtime_error("Opposite D-pad directions can't be pressed together.");
-    }
-    if (up){
-        return right ? NintendoSwitch::DPAD_UP_RIGHT : left ? NintendoSwitch::DPAD_UP_LEFT : NintendoSwitch::DPAD_UP;
-    }
-    if (down){
-        return right ? NintendoSwitch::DPAD_DOWN_RIGHT : left ? NintendoSwitch::DPAD_DOWN_LEFT : NintendoSwitch::DPAD_DOWN;
-    }
-    return right ? NintendoSwitch::DPAD_RIGHT : left ? NintendoSwitch::DPAD_LEFT : NintendoSwitch::DPAD_NONE;
-}
-
-
-//  Given the arguments of press_buttons or move_stick, return the controller
-//  input to hold:
-//  - the buttons in "buttons", e.g. ["L", "R"] or ["DPAD_UP", "DPAD_RIGHT"],
-//  - for move_stick, the stick in "stick" tilted to ("x", "y").
-//  The tool's schema already limits "buttons" to the known names.
-//  Throw `std::runtime_error` for opposite D-pad directions.
-ControllerInput read_controller_input(const JsonObject& arguments){
-    ControllerInput input;
-    bool dpad_up = false;
-    bool dpad_down = false;
-    bool dpad_left = false;
-    bool dpad_right = false;
-    const JsonArray* button_names = arguments.get_array("buttons");
-    if (button_names != nullptr){
-        for (const JsonValue& button_name_value : *button_names){
-            const std::string& button_name = button_name_value.to_string_throw();
-            auto iter = BUTTON_NAME_TO_BUTTON.find(button_name);
-            if (iter != BUTTON_NAME_TO_BUTTON.end()){
-                input.buttons |= iter->second;
-            }
-            dpad_up |= button_name == "DPAD_UP";
-            dpad_down |= button_name == "DPAD_DOWN";
-            dpad_left |= button_name == "DPAD_LEFT";
-            dpad_right |= button_name == "DPAD_RIGHT";
+//  Given the arguments of run_controller_commands, return its commands, e.g.
+//  [{"command": "Down", "duration_ms": 80}, {"command": "wait", "duration_ms": 300}].
+//  The tool's schema already checked each command's fields.
+//  Throw `std::runtime_error` if a command is longer than MAX_COMMAND_LENGTH,
+//  or if the commands would take longer than MAX_INPUT_DURATION.
+std::vector<ControllerCommand> read_controller_commands(const JsonObject& arguments){
+    std::vector<ControllerCommand> commands;
+    Milliseconds total_duration(0);
+    for (const JsonValue& command_value : arguments.get_array_throw("commands")){
+        const JsonObject& command_object = command_value.to_object_throw();
+        ControllerCommand command{
+            command_object.get_string_throw("command"),
+            Milliseconds(get_integer_argument(command_object, "duration_ms"))
+        };
+        if (command.text.size() > MAX_COMMAND_LENGTH){
+            throw std::runtime_error(std::format(
+                "Command {} is {} characters long. A command may have at most {}.",
+                commands.size() + 1, command.text.size(), MAX_COMMAND_LENGTH
+            ));
         }
+        total_duration += command.duration;
+        commands.emplace_back(std::move(command));
     }
-    input.dpad = to_dpad_position(dpad_up, dpad_down, dpad_left, dpad_right);
-
-    const std::string* stick = arguments.get_string("stick");
-    if (stick != nullptr){
-        JoystickPosition tilt(arguments.get_double_throw("x"), arguments.get_double_throw("y"));
-        if (*stick == "right"){
-            input.right_joystick = tilt;
-        }else{
-            input.left_joystick = tilt;
-        }
+    if (total_duration > MAX_INPUT_DURATION){
+        throw std::runtime_error(std::format(
+            "The commands would take {} ms. One call may take at most {} ms.",
+            total_duration.count(), MAX_INPUT_DURATION.count()
+        ));
     }
-    return input;
-}
-
-
-//  Given how long each press holds the input, how long to hold nothing after
-//  each press, and how many presses to make, return the presses as pieces at
-//  most MAX_INPUT_PIECE long, e.g. hold 1200 ms, release 0 ms, repeat 1 gives
-//  pressed pieces of 500, 500 and 200 ms.
-std::vector<InputPiece> split_into_pieces(Milliseconds hold, Milliseconds release, int64_t repeat){
-    std::vector<InputPiece> pieces;
-    auto add_pieces = [&pieces](bool pressed, Milliseconds duration){
-        while (duration > 0ms){
-            const Milliseconds piece_duration = std::min(duration, MAX_INPUT_PIECE);
-            pieces.emplace_back(InputPiece{pressed, piece_duration});
-            duration -= piece_duration;
-        }
-    };
-    for (int64_t press = 0; press < repeat; press++){
-        add_pieces(true, hold);
-        add_pieces(false, release);
-    }
-    return pieces;
+    return commands;
 }
 
 
@@ -381,116 +308,94 @@ private:
 };
 
 
-//  Given a console ID, a controller input and the pieces of time to hold it
-//  (from `split_into_pieces()`), send them to the console's first controller
-//  and wait until they have played out.
+//  Given a console ID and the index of one of its controllers, cancel the
+//  commands queued on that controller, e.g. the rest of a call that ended
+//  early. Return false if the console or the controller is gone, or the user
+//  turned off the controller's input, so nothing was cancelled.
+bool cancel_queued_commands(uint64_t console_id, uint64_t controller_index){
+    bool cancelled = false;
+    ProgramTracker::instance().run_on_console(
+        console_id,
+        [&](TrackableConsole& console){
+            if (controller_index >= console.controllers()){
+                return;
+            }
+            console.controller(controller_index).try_run<AbstractController>(
+                [&](AbstractController& controller){
+                    controller.cancel_all_commands();
+                    cancelled = true;
+                }
+            );
+        }
+    );
+    return cancelled;
+}
+
+
+//  Given a console ID, the index of one of its controllers and the commands
+//  to send to it (from `read_controller_commands()`), send them in order and
+//  wait until they have played out. Each command lasts its duration, and the
+//  next one starts right after it. `ProgramTracker::run_controller_command()`
+//  sends each one, and the controller reads it in its own format.
 //
 //  The console stays in external-input mode (`ExternalInputScope`) for the
 //  whole call. Without it, the user switching to another window cancels the
-//  queued inputs, and the keyboard would replace them.
+//  queued commands, and the keyboard would replace them.
 //
-//  The pieces go out in batches that keep at most INPUT_LOOKAHEAD queued ahead
-//  of the Switch:
+//  Each command is sent once at most INPUT_LOOKAHEAD of the earlier ones is
+//  still queued ahead of the Switch:
 //  - Sending blocks while the controller's command queue is full, and it runs
-//    while the tracker's lock and the controller's lock are held. Short
-//    batches never fill the queue, so the main window, which also takes those
-//    locks, never waits on them for long.
-//  - Before each batch, the console is checked for a running program. A
-//    program the user starts meanwhile runs after at most INPUT_LOOKAHEAD of
-//    the agent's inputs: starting a program does not clear inputs that are
-//    already queued.
-//  - "canceller" can end the call between batches.
+//    while the tracker's lock is held, which the main window also takes.
+//    Sending one command at a time never fills the queue.
+//  - Before each command, the console is checked for a running program. A
+//    program the user starts meanwhile runs once the queued commands end:
+//    starting a program does not clear them.
+//  - "canceller" can end the call between commands.
 //
-//  Throw `std::runtime_error` if the console closes, a program runs on it,
-//  its controller input is turned off, its first controller can't take the
-//  inputs, or "canceller" cancels the call. The message says how much of the
-//  inputs was sent if the error comes partway.
-void play_controller_input(
+//  If the call ends early, the commands still queued are cancelled, unless a
+//  program has started on the console: that would cancel its inputs too.
+//
+//  Throw `std::runtime_error` if the console closes, a program runs on it, the
+//  controller can't take a command, or "canceller" cancels the call. The
+//  message says which command failed if the error comes partway.
+void play_controller_commands(
     uint64_t console_id,
-    const ControllerInput& input,
-    const std::vector<InputPiece>& pieces,
+    uint64_t controller_index,
+    const std::vector<ControllerCommand>& commands,
     McpToolCanceller& canceller
 ){
-    Milliseconds total_duration(0);
-    for (const InputPiece& piece : pieces){
-        total_duration += piece.duration;
-    }
-
-    //  When the inputs sent so far will have played out.
+    //  When the commands sent so far will have played out.
     WallClock queued_until = current_time();
-    Milliseconds sent_duration(0);
-    size_t next_piece = 0;
+    size_t sent_commands = 0;
     try{
         ExternalInputScope external_input(console_id);
-        while (next_piece < pieces.size()){
-            //  Send the next batch once less than half of INPUT_LOOKAHEAD is queued.
-            canceller.wait_until(queued_until - INPUT_LOOKAHEAD / 2);
+        for (const ControllerCommand& command : commands){
+            canceller.wait_until(queued_until - INPUT_LOOKAHEAD);
             throw_if_program_running(console_id);
-
-            //  "try_run()" skips the function, and reports no error, when the
-            //  user turned off the controller's input.
-            bool controller_took_inputs = false;
-            std::string controller_error;
-            std::string console_error = ProgramTracker::instance().run_on_console(
-                console_id,
-                [&](TrackableConsole& console){
-                    if (console.controllers() == 0){
-                        controller_error = "This console has no controller.";
-                        return;
-                    }
-                    controller_error = console.controller(0).try_run<NintendoSwitch::ProController>(
-                        [&](NintendoSwitch::ProController& controller){
-                            controller_took_inputs = true;
-                            const WallClock now = current_time();
-                            queued_until = std::max(queued_until, now);
-                            do{
-                                const InputPiece& piece = pieces[next_piece];
-                                if (piece.pressed){
-                                    controller.issue_full_controller_state(
-                                        nullptr, true, piece.duration,
-                                        input.buttons, input.dpad,
-                                        input.left_joystick, input.right_joystick
-                                    );
-                                }else{
-                                    controller.issue_nop(nullptr, piece.duration);
-                                }
-                                queued_until += piece.duration;
-                                sent_duration += piece.duration;
-                                next_piece++;
-                            }while (next_piece < pieces.size() && queued_until - now < INPUT_LOOKAHEAD);
-                        }
-                    );
-                }
+            const std::string error = ProgramTracker::instance().run_controller_command(
+                console_id, controller_index, command.duration, command.text.c_str()
             );
-            if (!console_error.empty()){
-                throw std::runtime_error(console_error);
+            if (!error.empty()){
+                throw std::runtime_error(error);
             }
-            if (controller_error.find("Incompatible controller type") != std::string::npos){
-                throw std::runtime_error(
-                    "The console's first controller is not a Pro Controller. "
-                    "The MCP tools support only the Pro Controller."
-                );
-            }
-            if (!controller_error.empty()){
-                throw std::runtime_error("The controller can't take the inputs: " + controller_error);
-            }
-            if (!controller_took_inputs){
-                throw std::runtime_error(std::format(
-                    "Input is turned off for console {}'s controller. Ask the user to check the box "
-                    "next to the controller in SerialPrograms, then try again.",
-                    console_id
-                ));
-            }
+            queued_until = std::max(queued_until, current_time()) + command.duration;
+            sent_commands++;
         }
         canceller.wait_until(queued_until);
     }catch (const std::runtime_error& error){
-        if (sent_duration == 0ms){
+        if (sent_commands == 0){
             throw;
         }
-        throw std::runtime_error(std::format(
-            "The inputs stopped partway: {} of {} ms were sent. {}",
-            sent_duration.count(), total_duration.count(), error.what()
-        ));
+        std::string message = sent_commands < commands.size()
+            ? std::format(
+                "Command {} of {} (\"{}\") failed: {}",
+                sent_commands + 1, commands.size(), commands[sent_commands].text, error.what()
+            )
+            : std::format("The call ended before its commands finished: {}", error.what());
+        if (running_program_error(console_id).empty() && cancel_queued_commands(console_id, controller_index)){
+            message += " The commands still queued were cancelled.";
+        }
+        throw std::runtime_error(message);
     }
 }
 
@@ -533,43 +438,9 @@ McpContent take_screenshot(uint64_t console_id, size_t max_width){
 }
 
 
-//  Given the arguments of press_buttons or move_stick, send the input through
-//  the console, wait for it to play out, and return the tool's result:
-//  "summary", plus a screenshot if the "screenshot" argument asks for one.
-//  Throw `std::runtime_error` if the inputs can't be sent, or if "canceller"
-//  cancels the call.
-McpToolResult run_input_tool(
-    const JsonObject& arguments,
-    Milliseconds hold,
-    Milliseconds release,
-    int64_t repeat,
-    std::string summary,
-    McpToolCanceller& canceller
-){
-    const Milliseconds input_duration = (hold + release) * repeat;
-    if (input_duration > MAX_INPUT_DURATION){
-        throw std::runtime_error(std::format(
-            "The inputs would take {} ms. One call may take at most {} ms.",
-            input_duration.count(), MAX_INPUT_DURATION.count()
-        ));
-    }
-    const ControllerInput input = read_controller_input(arguments);
-    const uint64_t console_id = resolve_console_id(arguments);
-    play_controller_input(console_id, input, split_into_pieces(hold, release, repeat), canceller);
-
-    McpToolResult result = McpToolResult::text(std::move(summary));
-    if (!arguments.get_boolean_throw("screenshot")){
-        return result;
-    }
-    canceller.wait_for(Milliseconds(get_integer_argument(arguments, "settle_ms")));
-    result.content.emplace_back(take_screenshot(console_id, INPUT_TOOL_SCREENSHOT_WIDTH));
-    return result;
-}
-
-
 //  Given a console ID and the program that owns it, if any, return a line
 //  about the console for get_status, e.g.
-//  "Console 3 (program 2): video 1920x1080, Pro Controller ready".
+//  "Console 3 (program 2): video 1920x1080, controller 0: NS1: Wired Pro Controller, ready".
 std::string describe_console(uint64_t console_id, const std::optional<uint64_t>& program_id){
     std::string description = program_id.has_value()
         ? std::format("Console {} (program {})", console_id, program_id.value())
@@ -585,9 +456,16 @@ std::string describe_console(uint64_t console_id, const std::optional<uint64_t>&
                 description += ", no controller";
                 return;
             }
-            ControllerSession& controller = console.controller(0);
-            description += ", " + CONTROLLER_TYPE_STRINGS.get_string(controller.controller_type());
-            description += controller.ready() ? " ready" : " not ready";
+            for (size_t index = 0; index < console.controllers(); index++){
+                ControllerSession& controller = console.controller(index);
+                description += std::format(
+                    ", controller {}: {}, {}{}",
+                    index,
+                    CONTROLLER_TYPE_STRINGS.get_string(controller.controller_type()),
+                    controller.ready() ? "ready" : "not ready",
+                    controller.input_enabled() ? "" : ", input turned off"
+                );
+            }
         }
     );
     if (!error.empty()){
@@ -624,43 +502,8 @@ std::string describe_status(){
     for (const auto& [console_id, program_id] : console_to_program){
         status += "- " + describe_console(console_id, program_id) + "\n";
     }
-    status += "\nInput tools use each console's first controller.";
+    status += "\nrun_controller_commands uses controller 0 unless you pass controller_index.";
     return status;
-}
-
-
-//  Return the JSON schema text of the "buttons" argument, listing every
-//  button and D-pad name.
-std::string make_buttons_schema(const std::string& description){
-    JsonArray button_names;
-    for (const auto& item : BUTTON_NAME_TO_BUTTON){
-        button_names.push_back(item.first);
-    }
-    for (const std::string& dpad_name : DPAD_NAMES){
-        button_names.push_back(dpad_name);
-    }
-    JsonObject item_schema;
-    item_schema["type"] = "string";
-    item_schema["enum"] = std::move(button_names);
-    JsonObject schema;
-    schema["type"] = "array";
-    schema["minItems"] = 1;
-    schema["items"] = std::move(item_schema);
-    schema["description"] = description;
-    return schema.dump(-1);
-}
-
-//  Given the "buttons" argument, e.g. ["L", "R"], return the names joined for
-//  a message, e.g. "L + R".
-std::string join_button_names(const JsonArray& buttons){
-    std::string ret;
-    for (const JsonValue& button : buttons){
-        if (!ret.empty()){
-            ret += " + ";
-        }
-        ret += button.to_string_throw();
-    }
-    return ret;
 }
 
 
@@ -747,90 +590,62 @@ void register_mcp_tools(
     );
 
     tools.add_tool(
-        "press_buttons",
-        "Press buttons together, optionally several times, e.g. [\"A\"] to confirm "
-        "or [\"DPAD_DOWN\"] with repeat 3 to move down a menu three times.",
+        "run_controller_commands",
+        "Send commands to a console's controller, one after another, then return a screenshot. "
+        "Each command lasts its duration_ms, and the next one starts right after it.\n"
+        "The controller reads each command in its own format. get_status shows each console's controllers.\n"
+        "- Pro Controller and Wired Controller: buttons to hold together, joined by commas, e.g. \"A\" or \"L,R\". "
+        "The buttons are A B X Y L R ZL ZR + - Home Capture, LJ and RJ (pressing a stick in), "
+        "and Up Down Left Right for the D-pad (\"Up,Right\" is a diagonal). "
+        "Add |JSL:x:y or |JSR:x:y to tilt the left or right stick, with x and y from -1 to 1 "
+        "(+x is right, +y is up), e.g. \"JSL:0:1\" walks forward and \"B|JSL:1:0\" runs right while holding B.\n"
+        "- Left or Right Joycon: the same, with JS:x:y for its one stick.\n"
+        "- \"wait\" holds nothing for duration_ms. Two presses of the same button in a row run together "
+        "into one long press, so put a wait between them: "
+        "\"Down\" 80 ms, \"wait\" 300 ms, \"Down\" 80 ms moves down a menu twice.",
         parse_json(R"({"type": "object", "properties": {
-            "buttons": )" + make_buttons_schema(
-                "The buttons to press together, e.g. [\"A\"] or [\"L\", \"R\"]. "
-                "Two D-pad directions make a diagonal."
-            ) + R"(,
-            "hold_ms": {
-                "type": "integer", "minimum": 1, "maximum": 10000, "default": 80,
-                "description": "How long to hold the buttons in each press."
+            "commands": {
+                "type": "array", "minItems": 1, "maxItems": 100,
+                "description": "The commands, in the order to run them.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "command": {
+                            "type": "string",
+                            "description": "What the controller does, e.g. \"A\", \"B|JSL:0:1\" or \"wait\"."
+                        },
+                        "duration_ms": {
+                            "type": "integer", "minimum": 0, "maximum": 60000,
+                            "description": "How long the command lasts. A button press usually needs 80 ms."
+                        }
+                    },
+                    "required": ["command", "duration_ms"],
+                    "additionalProperties": false
+                }
             },
-            "release_ms": {
-                "type": "integer", "minimum": 0, "maximum": 10000, "default": 300,
-                "description": "How long to wait after each press before the next one. At least 50 when repeat is above 1."
-            },
-            "repeat": {
-                "type": "integer", "minimum": 1, "maximum": 100, "default": 1,
-                "description": "How many times to press."
+            "controller_index": {
+                "type": "integer", "minimum": 0, "default": 0,
+                "description": "Which of the console's controllers to use, from get_status. Most consoles have only controller 0."
             },
             )" + console_id_property + "," + screenshot_property + "," + settle_ms_property + R"(
-        }, "required": ["buttons"], "additionalProperties": false})"),
+        }, "required": ["commands"], "additionalProperties": false})"),
         [&canceller](const JsonValue& arguments_value){
             const JsonObject& arguments = arguments_value.to_object_throw();
-            const int64_t repeat = get_integer_argument(arguments, "repeat");
-            const Milliseconds release(get_integer_argument(arguments, "release_ms"));
-            if (repeat > 1 && release < MIN_RELEASE_BETWEEN_PRESSES){
-                throw std::runtime_error(std::format(
-                    "release_ms must be at least {} when repeat is above 1. "
-                    "With less, the presses run together into one long press.",
-                    MIN_RELEASE_BETWEEN_PRESSES.count()
-                ));
-            }
-            std::string summary = "Pressed " + join_button_names(arguments.get_array_throw("buttons"));
-            summary += repeat == 1 ? std::string(".") : std::format(" {} times.", repeat);
-            return run_input_tool(
-                arguments,
-                Milliseconds(get_integer_argument(arguments, "hold_ms")),
-                release,
-                repeat,
-                std::move(summary),
-                canceller
-            );
-        }
-    );
+            const std::vector<ControllerCommand> commands = read_controller_commands(arguments);
+            const uint64_t console_id = resolve_console_id(arguments);
+            const uint64_t controller_index = (uint64_t)get_integer_argument(arguments, "controller_index");
+            play_controller_commands(console_id, controller_index, commands, canceller);
 
-    tools.add_tool(
-        "move_stick",
-        "Tilt a stick for a while, optionally while holding buttons: "
-        "walk, move a cursor, or turn the camera.",
-        parse_json(R"({"type": "object", "properties": {
-            "stick": {
-                "type": "string", "enum": ["left", "right"], "default": "left",
-                "description": "The left stick usually moves the character; the right stick turns the camera."
-            },
-            "x": {
-                "type": "number", "minimum": -1, "maximum": 1,
-                "description": "Horizontal tilt: -1 is full left, 1 is full right."
-            },
-            "y": {
-                "type": "number", "minimum": -1, "maximum": 1,
-                "description": "Vertical tilt: -1 is full down, 1 is full up."
-            },
-            "duration_ms": {
-                "type": "integer", "minimum": 1, "maximum": 60000, "default": 500,
-                "description": "How long to hold the stick."
-            },
-            "buttons": )" + make_buttons_schema(
-                "Buttons to hold at the same time, e.g. [\"B\"] to run in many games."
-            ) + ",\n" + console_id_property + "," + screenshot_property + "," + settle_ms_property + R"(
-        }, "required": ["x", "y"], "additionalProperties": false})"),
-        [&canceller](const JsonValue& arguments_value){
-            const JsonObject& arguments = arguments_value.to_object_throw();
-            const Milliseconds duration(get_integer_argument(arguments, "duration_ms"));
-            const JsonArray* held_buttons = arguments.get_array("buttons");
-            std::string summary = std::format(
-                "Held the {} stick at ({}, {}) for {} ms{}.",
-                arguments.get_string_throw("stick"),
-                arguments.get_double_throw("x"),
-                arguments.get_double_throw("y"),
-                duration.count(),
-                held_buttons == nullptr ? "" : " while holding " + join_button_names(*held_buttons)
-            );
-            return run_input_tool(arguments, duration, 0ms, 1, std::move(summary), canceller);
+            McpToolResult result = McpToolResult::text(std::format(
+                "Ran {} command{} on controller {} of console {}.",
+                commands.size(), commands.size() == 1 ? "" : "s", controller_index, console_id
+            ));
+            if (!arguments.get_boolean_throw("screenshot")){
+                return result;
+            }
+            canceller.wait_for(Milliseconds(get_integer_argument(arguments, "settle_ms")));
+            result.content.emplace_back(take_screenshot(console_id, INPUT_TOOL_SCREENSHOT_WIDTH));
+            return result;
         }
     );
 

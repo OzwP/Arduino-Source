@@ -146,7 +146,9 @@ ControllerSession* ProgramTracker::get_controller(
         return nullptr;
     }
     if (controller_index >= console->controllers()){
-        error = "reset_serial(" + std::to_string(console_id) + ") - Index out of bounds.";
+        error = header + ": Console " + std::to_string(console_id) + " has no controller "
+            + std::to_string(controller_index) + ". It has " + std::to_string(console->controllers())
+            + ", numbered from 0.";
         global_logger_tagged().log("ProgramTracker::" + error, COLOR_RED);
         return nullptr;
     }
@@ -224,15 +226,27 @@ std::string ProgramTracker::run_controller_command(
         return error;
     }
 
+    bool controller_ran = false;
+    bool command_read = false;
     try{
         error = controller->try_run<AbstractController>(
-            [=](AbstractController& controller){
-                controller.run_string_command(duration, command);
+            [&](AbstractController& abstract_controller){
+                controller_ran = true;
+                command_read = abstract_controller.run_string_command(duration, command);
             }
         );
     }catch (Exception& e){
         e.log(global_logger_tagged());
         error = e.to_str();
+    }
+    //  "try_run()" skips the function, and reports no error, when the user
+    //  turned off the controller's input.
+    if (error.empty() && !controller_ran){
+        error = header + ": Input is turned off for this controller. "
+            "Check the box next to the controller in SerialPrograms to turn it on.";
+    }
+    if (error.empty() && !command_read){
+        error = header + ": The controller can't read the command \"" + command + "\".";
     }
     if (error.empty()){
         global_logger_tagged().log("ProgramTracker::" + header, COLOR_BLUE);
